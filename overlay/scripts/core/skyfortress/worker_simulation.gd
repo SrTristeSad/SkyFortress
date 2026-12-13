@@ -13,6 +13,8 @@ const Items = preload("res://scripts/core/items/item_table.gd")
 const Inventory = preload("res://scripts/core/actors/components/inventory.gd")
 const Content = preload("res://scripts/core/content/content_registry.gd")
 const STEP_TICKS := 4
+const BLOCKED_TICKS := 16
+const Health = preload("res://scripts/core/actors/components/health.gd")
 
 var grid: Grid
 var scheduler: Scheduler
@@ -27,6 +29,8 @@ var _legs: Dictionary = {}
 var _tick: int = 0
 var _revision: int
 var _disposed: bool = false
+var _fall_events: Array[Dictionary] = []
+var _stance_cursor: Dictionary = {}
 
 func _init(topology: Grid, seed_value: int = 42) -> void:
 	grid = topology
@@ -37,6 +41,7 @@ func _init(topology: Grid, seed_value: int = 42) -> void:
 	scheduler = Scheduler.new(rng, content)
 	var ledger := scheduler.queue.get_reservation_table()
 	orders = Orders.new(grid, ledger, _occupied)
+	orders.completion_guard = _construction_guard
 	routing = Routing.new(grid)
 	scheduler.links_of = routing.links
 	items = Items.new(content, rng, _roster, Callable(), Callable(), _is_stockpile,
@@ -52,7 +57,7 @@ func _cell(actor: Dictionary) -> Vector3i:
 
 func _occupied(cell: Vector3i) -> bool:
 	for actor in actors:
-		if _cell(actor) == cell:
+		if not actor.get("lost", false) and _cell(actor) == cell:
 			return true
 	return false
 
@@ -62,7 +67,7 @@ func add_worker(id: String, cell: Vector3i) -> bool:
 	for actor in actors:
 		if actor["id"] == id:
 			return false
-	actors.append({"id": id, "kind": "colonist", "x": cell.x, "y": cell.y, "z": cell.z, "hands": [], "labourTable": {}})
+	actors.append({"id": id, "kind": "colonist", "x": cell.x, "y": cell.y, "z": cell.z, "hands": [], "labourTable": {}, "health": Health.build_full({"maxHp": 100}), "lost": false})
 	actors.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return a["id"] < b["id"])
 	return true
 
@@ -105,9 +110,18 @@ func _submit_work(origin: Vector3i, tick_number: int) -> Dictionary:
 	var stands := _stands(origin)
 	if stands.is_empty():
 		return {"ok": false}
-	# Provisional deterministic stance; multiple candidates for assignment are
-	# a future improvement. Delivery independently tries all valid stances.
-	var result := scheduler.submit(stands[0], Queue.Priority.NORMAL, tick_number, "site_work")
+	var reachable: Array[Vector3i] = []
+	for stand in stands:
+		for actor in actors:
+			if not actor.get("lost", false) and routing.reachable(_cell(actor), stand):
+				reachable.append(stand)
+				break
+	if reachable.is_empty():
+		return {"ok": false}
+	var cursor := int(_stance_cursor.get(origin, 0)) % reachable.size()
+	var result := scheduler.submit(reachable[cursor], Queue.Priority.NORMAL, tick_number, "site_work")
+	if result["ok"]:
+		_stance_cursor[origin] = cursor + 1
 	if result["ok"]:
 		scheduler.queue.attach_site(result["job_id"], origin)
 	return result
@@ -136,6 +150,8 @@ func tick() -> void:
 	if _disposed:
 		return
 	_tick += 1
+	_fall_events.clear()
+	_resolve_falls()
 	if grid.revision() != _revision:
 		# Original pending searches may retain obsolete frontier data. Reset
 		# them; active legs are rebuilt from each actual current cell.
@@ -163,9 +179,10 @@ func tick() -> void:
 	planner.advance(_tick)
 	var available: Array[Dictionary] = []
 	for actor in actors:
-		if grid.walkable(_cell(actor)):
+		if not actor.get("lost", false) and grid.walkable(_cell(actor)):
 			available.append(actor)
-	scheduler.tick(_tick, available, grid.walkable, Vector3i.ZERO, grid.dimensions() - Vector3i.ONE)
+	scheduler.tick(_tick, available, grid.walkable, Vector3i.ZERO, grid.dimensions() - Vector3i.ONE,
+		Callable(), Callable(), [], {}, routing.reachable)
 	var assigned := scheduler.get_assignments()
 	for actor in actors:
 		var worker: String = actor["id"]
@@ -179,17 +196,17 @@ func _advance(actor: Dictionary, job: Dictionary) -> void:
 	var worker: String = actor["id"]
 	var site_id := _site_id(job["site"])
 	var origin: Vector3i = job["site"]
-	if site_id.is_empty() or not grid.walkable(_cell(actor)):
+	if site_id.is_empty() or actor.get("lost", false) or not grid.walkable(_cell(actor)):
 		_finish(actor, job, false)
 		return
 	var delivering: bool = job["kind"] == "site_fetch" and job["cell"] != null
 	var targets: Array[Vector3i] = []
 	if delivering:
-		targets = _stands(origin)
+		targets = _stands(origin).filter(func(cell: Vector3i) -> bool: return routing.reachable(_cell(actor), cell))
 	else:
 		targets.append(job["target"])
 	if not _legs.has(worker):
-		_legs[worker] = {"targets": targets, "index": 0, "request": null, "step": 1, "wait": 0}
+		_legs[worker] = {"targets": targets, "index": 0, "request": null, "step": 1, "wait": 0, "blocked": 0}
 	var leg: Dictionary = _legs[worker]
 	if int(leg["index"]) >= leg["targets"].size():
 		_finish(actor, job, false)
@@ -205,17 +222,26 @@ func _advance(actor: Dictionary, job: Dictionary) -> void:
 		if status != "found":
 			leg["index"] += 1
 			leg["request"] = null
+			leg["step"] = 1
+			leg["wait"] = 0
+			leg["blocked"] = 0
 			return
 		var path := request.path()
 		var step: int = leg["step"]
 		if step >= path.size() or not grid.walkable(path[step]):
 			_finish(actor, job, false)
 			return
+		var next: Vector3i = path[step]
+		if _occupied(next):
+			leg["blocked"] += 1
+			if int(leg["blocked"]) >= BLOCKED_TICKS:
+				_finish(actor, job, false)
+			return
+		leg["blocked"] = 0
 		leg["wait"] += 1
 		if int(leg["wait"]) < STEP_TICKS:
 			return
 		leg["wait"] = 0
-		var next: Vector3i = path[step]
 		actor["x"] = next.x
 		actor["y"] = next.y
 		actor["z"] = next.z
@@ -243,6 +269,78 @@ func _advance(actor: Dictionary, job: Dictionary) -> void:
 			_finish(actor, job, true)
 		elif not result["ok"] and result.get("reason") != "actor_on_site":
 			_finish(actor, job, false)
+
+
+## Reject a block that would cut a worker off from all previously reachable
+## stockpiles. With no reachable stockpile, no new safety claim is made.
+func _construction_guard(cell: Vector3i, kind: String) -> String:
+	if kind == "stair":
+		return ""
+	if _stockpile.has(cell):
+		return "stockpile_on_site"
+	var hypothetical: Grid = grid.with_block(cell, kind)
+	if hypothetical == null:
+		return "unsupported"
+	var after := Routing.new(hypothetical)
+	for actor in actors:
+		if actor.get("lost", false):
+			continue
+		var position := _cell(actor)
+		if not grid.walkable(position):
+			continue
+		var before_access := false
+		var after_access := false
+		for anchor: Vector3i in _stockpile:
+			before_access = before_access or routing.reachable(position, anchor)
+			after_access = after_access or after.reachable(position, anchor)
+		if before_access and not after_access:
+			return "worker_isolation"
+	return ""
+
+func fall_events() -> Array[Dictionary]:
+	return _fall_events.duplicate(true)
+
+## Resolve gravity before job assignment. A fall follows the same x/y column,
+## cannot pass through a solid block, and never teleports to a distant island.
+## Void victims are kept as terminal records (including their inventory).
+func _resolve_falls() -> void:
+	for actor in actors:
+		if actor.get("lost", false) or grid.walkable(_cell(actor)):
+			continue
+		var start := _cell(actor)
+		var worker: String = actor["id"]
+		var assignment: Dictionary = scheduler.get_assignments().get(worker, {})
+		if not assignment.is_empty():
+			var job := scheduler.queue.get_job(assignment["job_id"])
+			if not job.is_empty():
+				_finish(actor, job, false)
+		scheduler.retire_worker(worker)
+		_legs.erase(worker)
+		var landing := Vector3i(start.x, start.y, start.z - 1)
+		var found := false
+		while landing.z >= 0:
+			if grid.walkable(landing):
+				found = true
+				break
+			if not grid.block_at(landing).is_empty():
+				break
+			landing.z -= 1
+		if found and _occupied(landing):
+			continue
+		var health: Dictionary = actor["health"]
+		if found:
+			var distance := start.z - landing.z
+			actor["z"] = landing.z
+			health["hp"] = int(health["hp"]) - maxi(0, distance - 1) * 10
+			Health.clamp_bounds(health)
+			actor["lost"] = health["dead"]
+			_fall_events.append({"worker": worker, "from": start, "to": landing, "distance": distance, "lost": actor["lost"]})
+			_drop_hands(actor)
+		else:
+			health["hp"] = 0
+			Health.clamp_bounds(health)
+			actor["lost"] = true
+			_fall_events.append({"worker": worker, "from": start, "lost": true, "reason": "no_landing"})
 
 ## Break callback ownership cycles once the headless host is finished.
 func dispose() -> void:

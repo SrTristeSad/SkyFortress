@@ -40,3 +40,11 @@ worker_simulation.gd conecta GlobalAssignment, JobQueue, ConstructionGiver e Ite
 Limites experimentais: host separado de WorldState e do TickPipeline principal; apenas construção e transporte. Não usa ainda ToilExecutor, necessidades, combate, salvamento de atores ou colisão entre trabalhadores durante movimento. A primeira posição adjacente para site_work é provisória (pode bloquear um projeto que teria outra posição acessível); a entrega tenta posições alternativas. Deslocamento usa quatro ticks por célula. A mudança de topologia descarta buscas pendentes e pernas ativas. Atores sem apoio não caem ainda; mantêm inventário até existir local seguro. Projetos sem apoio e sem posição de reembolso segura precisam de tratamento adicional. Não ligar ao jogo ainda.
 
 Teste escrito, não executado no Godot neste ambiente. Nenhuma alteração de cena, interface ou arte.
+
+## Etapa 5 — segurança de trabalhadores e conectividade
+
+- Reutiliza RegionMap do Deepholm, com cache por revisão e alcance estrito entre células caminháveis. Seleção de posição de trabalho considera regiões acessíveis e alterna posições após novas submissões.
+- Antes do último tick de uma obra, uma cópia hipotética da grade verifica se o bloco cortaria o acesso de algum trabalhador a todos os estoques anteriormente acessíveis. Protege também células de estoque. Sem estoque acessível não há garantia de rota de fuga. Não modifica a grade durante a análise.
+- A execução impede dois atores de ocupar a mesma célula durante deslocamento. Após 16 ticks bloqueados, libera a tarefa e devolve o material carregado ao chão quando seguro. Não resolve todos os impasses nem faz desvio dinâmico de outros atores.
+- Gravidade resolve queda vertical após perda de apoio, com evento e dano provisório de 10 HP por célula além da primeira. Sem pouso válido o ator vira registro terminal, mantendo inventário como registro de perda; sem simular recuperação no vazio. Pouso ocupado aguarda uma célula livre. HP inicial provisório de 100.
+- Teste de regressão cobre isolamento, cache de regiões, queda e vazio. A suíte não foi executada: Godot e acesso direto à rede indisponíveis no container. O host ainda não está integrado ao WorldState principal. Nenhum arquivo visual alterado.

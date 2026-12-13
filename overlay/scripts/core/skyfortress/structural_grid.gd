@@ -172,3 +172,17 @@ func restore_initial_blocks(candidate: Dictionary) -> bool:
 	_blocks = candidate.duplicate(true)
 	_revision += 1
 	return true
+
+## Detached hypothetical grid for safety checks. No live mutation or revision change.
+func with_block(cell: Vector3i, kind: String) -> Variant:
+	if not preview_build(cell, kind)["ok"]:
+		return null
+	var foundation: Array[Vector2i] = []
+	for key: Vector2i in _ground:
+		foundation.append(key)
+	var copy = get_script().new(_size, foundation)
+	var candidate := _blocks.duplicate()
+	candidate[cell] = kind
+	if not copy.restore_initial_blocks(candidate):
+		return null
+	return copy

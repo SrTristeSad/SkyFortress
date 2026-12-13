@@ -15,6 +15,7 @@ var _grid: Grid
 var _sites := Sites.new()
 var _reservations: Reservations
 var _occupied: Callable
+var completion_guard: Callable = Callable()
 
 ## occupied(cell) is a read-only query of actual actor occupancy.
 func _init(grid: Grid, reservations: Reservations, occupied: Callable) -> void:
@@ -104,6 +105,10 @@ func work_tick(id: String, worker: String, position: Vector3i) -> Dictionary:
 		return check
 	if bool(_occupied.call(cell)):
 		return {"ok": false, "reason": "actor_on_site"}
+	if int(site["progress"]) + 1 >= int(site["build_ticks"]) and completion_guard.is_valid():
+		var veto: String = completion_guard.call(cell, site["kind"])
+		if not veto.is_empty():
+			return {"ok": false, "reason": veto}
 	var progress := _sites.add_progress(id, 1)
 	if progress < int(site["build_ticks"]):
 		return {"ok": true, "completed": false, "progress": progress}
