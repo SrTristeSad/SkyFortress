@@ -156,3 +156,19 @@ func link_flags(cell: Vector3i) -> int:
 	if block_at(cell) == "stair" and walkable(cell + ABOVE):
 		flags |= 2
 	return flags
+
+## Loader-only atomic initialization. Never overwrite an existing or edited grid.
+func restore_initial_blocks(candidate: Dictionary) -> bool:
+	if _revision != 0 or not _blocks.is_empty():
+		return false
+	for value in candidate:
+		if typeof(value) != TYPE_VECTOR3I or typeof(candidate[value]) != TYPE_STRING:
+			return false
+		var cell: Vector3i = value
+		if not contains(cell) or not candidate[cell] in KINDS:
+			return false
+	if _supported(candidate).size() != candidate.size():
+		return false
+	_blocks = candidate.duplicate(true)
+	_revision += 1
+	return true

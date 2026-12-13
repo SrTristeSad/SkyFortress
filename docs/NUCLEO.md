@@ -15,3 +15,12 @@ Prioridade: somente simulação. Nenhum arquivo de cena, câmera, interface ou a
 O módulo é isolado de WorldState intencionalmente: ainda não é ligado ao agendador, reservas, transporte, inventário, salvamento ou comandos originais. Não há duas simulações de trabalhadores. A próxima etapa do núcleo é inserir o contrato de construção em ConstructionSystem e adaptar a passabilidade e o agendador preservando as regras de tarefas originais. Antes de ligar ao mundo, definir mapeamento de altura e profundidade, estado serializado e migração, sincronização de reservas e remoção segura quando houver atores no bloco. O colapso por enquanto retorna eventos de dados; não aplica dano nem queda a atores.
 
 A grade é limitada a 256x256x64 e até 1.048.576 células. A sustentação recalcula a estrutura inteira; otimização incremental será avaliada com benchmarks. Testes escritos, ainda não executados por ausência do executável Godot no ambiente. Não considerar integração jogável.
+
+## Etapa 2 — ciclo de projetos e checkpoint
+
+- construction_orders.gd usa ConstructionSiteTable e ReservationTable originais para projetos, progresso, ocupação, limite de construtores, interrupção, retomada, cancelamento e devolução de materiais. Os custos e tempos são provisórios (parede: 2 pedras/20 ticks; piso: 1 madeira/10 ticks; escada: 2 madeiras/20 ticks). Só permite planejar blocos com apoio já construído.
+- As reservas de célula e de construtor têm namespace sky. O material físico continua sendo responsabilidade do chamador: retirar da origem, transportar e depositar somente o que possui. O adaptador não reserva pilhas nem cria inventário paralelo. Reembolsos devem ser colocados no mundo pelo chamador uma única vez. O progresso é uma chamada por tick pelo agendador futuro, não um relógio independente.
+- structure_codec.gd valida e restaura um checkpoint nativo Variant da grade. Não salva no disco, não serializa projetos/atores e ainda não integra o formato de save original. A revisão de topologia é local à instância restaurada.
+- test_skyfortress_construction_orders.gd verifica reserva concorrente, materiais, interrupção, conclusão, cancelamento, suporte perdido e restauração. Testes ainda não executados: Godot indisponível.
+
+Próximo: adaptar as reservas físicas, a entrega e o agendador original à nova topologia, inclusive validar que o construtor não fica isolado e tratar a queda de atores. O módulo não é ligado ao jogo ainda. Nenhuma mudança visual.
