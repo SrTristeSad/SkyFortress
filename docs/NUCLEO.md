@@ -24,3 +24,11 @@ A grade é limitada a 256x256x64 e até 1.048.576 células. A sustentação reca
 - test_skyfortress_construction_orders.gd verifica reserva concorrente, materiais, interrupção, conclusão, cancelamento, suporte perdido e restauração. Testes ainda não executados: Godot indisponível.
 
 Próximo: adaptar as reservas físicas, a entrega e o agendador original à nova topologia, inclusive validar que o construtor não fica isolado e tratar a queda de atores. O módulo não é ligado ao jogo ainda. Nenhuma mudança visual.
+
+## Etapa 3 — integração de contratos de materiais e tarefas
+
+- material_transfer.gd utiliza ItemTable, ActorInventory e ReservationTable originais. O transporte físico tem validação de reserva item:<id>, quantidade, capacidade, posição e entrega. A reserva pertence ao job existente; o executor que chama deve finalizar/liberar o job. Cancelamento com devolução cria itens físicos somente em uma célula caminhável.
+- construction_planner.gd reutiliza ConstructionGiver original, incluindo escolha de fontes em estoque, exclusão de reservas, controle de vagas e geração de site_fetch/site_work. Não implementa outro agendador.
+- test_skyfortress_material_transfer.gd exercita o planejador original com callbacks de fila controlados e ItemTable real, conservação de materiais, reserva concorrente e devolução.
+- Limite: o adaptador opera sobre coordenadas de altura da grade experimental; ainda não foi conectado ao TickPipeline/GlobalAssignment/ToilExecutor de WorldState. Os callbacks de submissão nos testes são substitutos controlados, não a fila real. O chamador precisa fornecer ator vivo, confirmar atribuição do trabalho, manter domínio de coordenadas único e tratar reservas e reconciliação após colapso. Não há movimento autônomo implementado nesta etapa. Não passar a ItemTable subterrânea diretamente sem conversão de coordenadas.
+- Nenhuma mudança visual; testes escritos e ainda não executados no Godot.
