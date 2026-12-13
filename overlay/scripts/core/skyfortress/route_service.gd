@@ -10,9 +10,12 @@ var _revision: int = -1
 func _init(grid: Grid) -> void:
 	_grid = grid
 
-func request(start: Vector3i, target: Vector3i) -> Request:
+func links() -> Links:
 	if _revision != _grid.revision():
 		var size := _grid.dimensions()
 		_links = Links.new(size.x, size.y, size.z, _grid.walkable, _grid.link_flags)
 		_revision = _grid.revision()
-	return Request.new(_grid, start, target, _links)
+	return _links
+
+func request(start: Vector3i, target: Vector3i) -> Request:
+	return Request.new(_grid, start, target, links())

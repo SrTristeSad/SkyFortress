@@ -32,3 +32,11 @@ Próximo: adaptar as reservas físicas, a entrega e o agendador original à nova
 - test_skyfortress_material_transfer.gd exercita o planejador original com callbacks de fila controlados e ItemTable real, conservação de materiais, reserva concorrente e devolução.
 - Limite: o adaptador opera sobre coordenadas de altura da grade experimental; ainda não foi conectado ao TickPipeline/GlobalAssignment/ToilExecutor de WorldState. Os callbacks de submissão nos testes são substitutos controlados, não a fila real. O chamador precisa fornecer ator vivo, confirmar atribuição do trabalho, manter domínio de coordenadas único e tratar reservas e reconciliação após colapso. Não há movimento autônomo implementado nesta etapa. Não passar a ItemTable subterrânea diretamente sem conversão de coordenadas.
 - Nenhuma mudança visual; testes escritos e ainda não executados no Godot.
+
+## Etapa 4 — execução headless com agendador real
+
+worker_simulation.gd conecta GlobalAssignment, JobQueue, ConstructionGiver e ItemTable originais à grade estrutural e aos adaptadores. O host possui um relógio explícito, encaminha a geração e seleção de tarefas ao Deepholm e executa as pernas de deslocamento/entrega/trabalho na topologia de altura. Não introduz outra fila ou heurística de atribuição. O teste de integração usa a fila real e tenta completar parede, escada e parede superior.
+
+Limites experimentais: host separado de WorldState e do TickPipeline principal; apenas construção e transporte. Não usa ainda ToilExecutor, necessidades, combate, salvamento de atores ou colisão entre trabalhadores durante movimento. A primeira posição adjacente para site_work é provisória (pode bloquear um projeto que teria outra posição acessível); a entrega tenta posições alternativas. Deslocamento usa quatro ticks por célula. A mudança de topologia descarta buscas pendentes e pernas ativas. Atores sem apoio não caem ainda; mantêm inventário até existir local seguro. Projetos sem apoio e sem posição de reembolso segura precisam de tratamento adicional. Não ligar ao jogo ainda.
+
+Teste escrito, não executado no Godot neste ambiente. Nenhuma alteração de cena, interface ou arte.
