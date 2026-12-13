@@ -1,0 +1,21 @@
+name: SkyFortress core
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  core-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Godot
+        run: |
+          curl --fail --location --retry 3 -o /tmp/godot.zip https://github.com/godotengine/godot-builds/releases/download/4.7.2-stable/Godot_v4.7.2-stable_linux.x86_64.zip
+          unzip -q /tmp/godot.zip -d /tmp/skyfortress-godot
+          chmod +x /tmp/skyfortress-godot/Godot_v4.7.2-stable_linux.x86_64
+      - name: Run SkyFortress tests
+        run: bash tools/test_core.sh /tmp/skyfortress-godot/Godot_v4.7.2-stable_linux.x86_64
