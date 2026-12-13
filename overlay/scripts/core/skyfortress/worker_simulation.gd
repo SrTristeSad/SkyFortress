@@ -15,6 +15,7 @@ const Content = preload("res://scripts/core/content/content_registry.gd")
 const STEP_TICKS := 4
 const BLOCKED_TICKS := 16
 const Health = preload("res://scripts/core/actors/components/health.gd")
+const NeedsAdapter = preload("res://scripts/core/skyfortress/worker_needs.gd")
 
 var grid: Grid
 var scheduler: Scheduler
@@ -23,6 +24,7 @@ var items: Items
 var routing: Routing
 var transfer: Transfer
 var planner: Planner
+var needs: NeedsAdapter
 var actors: Array[Dictionary] = []
 var _stockpile: Dictionary = {}
 var _legs: Dictionary = {}
@@ -48,6 +50,7 @@ func _init(topology: Grid, seed_value: int = 42) -> void:
 		scheduler.queue.get_reservation_table, Callable(), Callable())
 	transfer = Transfer.new(grid, orders, items, ledger)
 	planner = Planner.new(orders, items, ledger, _jobs, _is_stockpile, _submit_fetch, _submit_work)
+	needs = NeedsAdapter.new(grid, routing, items, scheduler, content, _interrupt_for_need)
 
 func _roster() -> Array[Dictionary]:
 	return actors
@@ -68,6 +71,7 @@ func add_worker(id: String, cell: Vector3i) -> bool:
 		if actor["id"] == id:
 			return false
 	actors.append({"id": id, "kind": "colonist", "x": cell.x, "y": cell.y, "z": cell.z, "hands": [], "labourTable": {}, "health": Health.build_full({"maxHp": 100}), "lost": false})
+	needs.initialize_actor(actors.back())
 	actors.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return a["id"] < b["id"])
 	return true
 
@@ -137,12 +141,14 @@ func _drop_hands(actor: Dictionary) -> void:
 func _finish(actor: Dictionary, job: Dictionary, completed: bool) -> void:
 	var worker: String = actor["id"]
 	var id: String = job["id"]
-	var site_id := _site_id(job["site"])
+	var site_id := "" if NeedsAdapter.KIND.has(job["kind"]) else _site_id(job["site"])
 	if not site_id.is_empty():
 		orders.interrupt(site_id, worker)
-	if not completed:
+	if not completed and not NeedsAdapter.KIND.has(job["kind"]):
 		_drop_hands(actor)
 	scheduler.finish(id, "complete_job" if completed else "fail_job")
+	if NeedsAdapter.KIND.has(job["kind"]):
+		needs.giver.resolve_job(id)
 	_legs.erase(worker)
 
 ## The one host clock. No independent worker scheduler or material store.
@@ -158,6 +164,7 @@ func tick() -> void:
 		for actor in actors:
 			scheduler.retire_worker(actor["id"])
 		_legs.clear()
+		needs.topology_changed()
 		_revision = grid.revision()
 	# Remove unsupported empty plans; funded plans remain until a caller
 	# supplies a safe refund cell. Never silently delete their materials.
@@ -169,6 +176,8 @@ func tick() -> void:
 		if not stands.is_empty():
 			transfer.cancel_at(site["id"], stands[0])
 	for job in _jobs():
+		if NeedsAdapter.KIND.has(job["kind"]):
+			continue
 		if _site_id(job["site"]).is_empty():
 			for actor in actors:
 				var assignment: Dictionary = scheduler.get_assignments().get(actor["id"], {})
@@ -176,13 +185,15 @@ func tick() -> void:
 					_drop_hands(actor)
 					_legs.erase(actor["id"])
 			scheduler.finish(job["id"], "cancel_job")
+	_advance_needs()
 	planner.advance(_tick)
 	var available: Array[Dictionary] = []
+	var searching := needs.giver.searching_colonist_ids()
 	for actor in actors:
-		if not actor.get("lost", false) and grid.walkable(_cell(actor)):
+		if not actor.get("lost", false) and grid.walkable(_cell(actor)) and not actor["id"] in searching:
 			available.append(actor)
 	scheduler.tick(_tick, available, grid.walkable, Vector3i.ZERO, grid.dimensions() - Vector3i.ONE,
-		Callable(), Callable(), [], {}, routing.reachable)
+		Callable(), Callable(), [], needs.giver.get_pending_assignments(), routing.reachable)
 	var assigned := scheduler.get_assignments()
 	for actor in actors:
 		var worker: String = actor["id"]
@@ -194,9 +205,10 @@ func tick() -> void:
 
 func _advance(actor: Dictionary, job: Dictionary) -> void:
 	var worker: String = actor["id"]
-	var site_id := _site_id(job["site"])
-	var origin: Vector3i = job["site"]
-	if site_id.is_empty() or actor.get("lost", false) or not grid.walkable(_cell(actor)):
+	var is_need := NeedsAdapter.KIND.has(job["kind"])
+	var site_id := "" if is_need else _site_id(job["site"])
+	var origin: Vector3i = job["target"] if is_need else job["site"]
+	if (not is_need and site_id.is_empty()) or actor.get("lost", false) or not grid.walkable(_cell(actor)):
 		_finish(actor, job, false)
 		return
 	var delivering: bool = job["kind"] == "site_fetch" and job["cell"] != null
@@ -247,6 +259,16 @@ func _advance(actor: Dictionary, job: Dictionary) -> void:
 		actor["z"] = next.z
 		leg["step"] += 1
 		return
+	if is_need:
+		if not needs.valid(job):
+			_finish(actor, job, false)
+			return
+		if job["kind"] == "sleep":
+			leg["rest_ticks"] = int(leg.get("rest_ticks", 0)) + 1
+			if int(leg["rest_ticks"]) < NeedsAdapter.SLEEP_TICKS:
+				return
+		_finish(actor, job, needs.consume(actor, job))
+		return
 	if job["kind"] == "site_fetch":
 		if not delivering:
 			var picked := transfer.pick_up(site_id, job["id"], job["item_id"], actor)
@@ -271,11 +293,48 @@ func _advance(actor: Dictionary, job: Dictionary) -> void:
 			_finish(actor, job, false)
 
 
+## Needs run on the same tick as construction. Original NeedGiver controls
+## thresholds, source ranking, backoff, and exclusive worker commitments.
+func _interrupt_for_need(actor: Dictionary) -> void:
+	var assignment: Dictionary = scheduler.get_assignments().get(actor["id"], {})
+	if assignment.is_empty():
+		return
+	var job := scheduler.queue.get_job(assignment["job_id"])
+	if not job.is_empty() and not NeedsAdapter.KIND.has(job["kind"]):
+		_finish(actor, job, false)
+	actor["work"] = null
+
+func _advance_needs() -> void:
+	var living: Array[Dictionary] = []
+	var roster: Dictionary = {}
+	var assignments := scheduler.get_assignments()
+	for actor in actors:
+		if actor.get("lost", false) or not grid.walkable(_cell(actor)):
+			continue
+		needs.decay(actor)
+		var id: String = actor["id"]
+		roster[id] = actor
+		living.append(actor)
+		# Existing tasks count as work for the original critical-need gate.
+		actor["work"] = {"job_id": assignments[id]["job_id"]} if assignments.has(id) else null
+	for worker in needs.giver.get_pending_assignments():
+		var job_id := needs.giver.get_pending_job(worker)
+		var job := scheduler.queue.get_job(job_id)
+		if not roster.has(worker) or job.is_empty() or not job.get("status", "") in ["queued", "active"] or not needs.valid(job) or not routing.reachable(_cell(roster[worker]), job["target"]):
+			if not job.is_empty() and job.get("status", "") in ["queued", "active"]:
+				scheduler.finish(job_id, "cancel_job")
+			_legs.erase(worker)
+			needs.giver.resolve_job(job_id)
+	needs.alerts.clear()
+	needs.giver.advance(living, _tick)
+
 ## Reject a block that would cut a worker off from all previously reachable
 ## stockpiles. With no reachable stockpile, no new safety claim is made.
 func _construction_guard(cell: Vector3i, kind: String) -> String:
 	if kind == "stair":
 		return ""
+	if needs.protected_cell(cell):
+		return "need_source_on_site"
 	if _stockpile.has(cell):
 		return "stockpile_on_site"
 	var hypothetical: Grid = grid.with_block(cell, kind)
@@ -348,6 +407,8 @@ func dispose() -> void:
 		return
 	_disposed = true
 	_legs.clear()
+	needs.dispose()
+	needs = null
 	planner = null
 	transfer = null
 	items = null
