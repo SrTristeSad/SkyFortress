@@ -12,6 +12,8 @@ const Queue = preload("res://scripts/core/jobs/job_queue.gd")
 const Items = preload("res://scripts/core/items/item_table.gd")
 const Inventory = preload("res://scripts/core/actors/components/inventory.gd")
 const Content = preload("res://scripts/core/content/content_registry.gd")
+const Resources = preload("res://scripts/core/skyfortress/natural_resources.gd")
+const HARVEST_JOB := "sky_harvest"
 const STEP_TICKS := 4
 const BLOCKED_TICKS := 16
 const Health = preload("res://scripts/core/actors/components/health.gd")
@@ -25,6 +27,8 @@ var routing: Routing
 var transfer: Transfer
 var planner: Planner
 var needs: NeedsAdapter
+var resources: Resources
+var _harvest_deliveries: Dictionary = {}
 var actors: Array[Dictionary] = []
 var _stockpile: Dictionary = {}
 var _legs: Dictionary = {}
@@ -36,6 +40,7 @@ var _stance_cursor: Dictionary = {}
 
 func _init(topology: Grid, seed_value: int = 42) -> void:
 	grid = topology
+	resources = Resources.new(grid)
 	_revision = grid.revision()
 	var rng := RandomNumberGenerator.new()
 	rng.seed = seed_value
@@ -141,12 +146,13 @@ func _drop_hands(actor: Dictionary) -> void:
 func _finish(actor: Dictionary, job: Dictionary, completed: bool) -> void:
 	var worker: String = actor["id"]
 	var id: String = job["id"]
-	var site_id := "" if NeedsAdapter.KIND.has(job["kind"]) else _site_id(job["site"])
+	var site_id := _site_id(job["site"]) if job["kind"] in ["site_fetch", "site_work"] else ""
 	if not site_id.is_empty():
 		orders.interrupt(site_id, worker)
 	if not completed and not NeedsAdapter.KIND.has(job["kind"]):
 		_drop_hands(actor)
 	scheduler.finish(id, "complete_job" if completed else "fail_job")
+	_harvest_deliveries.erase(id)
 	if NeedsAdapter.KIND.has(job["kind"]):
 		needs.giver.resolve_job(id)
 	_legs.erase(worker)
@@ -178,6 +184,10 @@ func tick() -> void:
 	for job in _jobs():
 		if NeedsAdapter.KIND.has(job["kind"]):
 			continue
+		if job["kind"] == HARVEST_JOB:
+			if not _harvest_deliveries.has(job["id"]) and (not resources.is_marked(job["target"]) or not resources.available(job["target"])):
+				_cancel_harvest_job(job)
+			continue
 		if _site_id(job["site"]).is_empty():
 			for actor in actors:
 				var assignment: Dictionary = scheduler.get_assignments().get(actor["id"], {})
@@ -186,6 +196,8 @@ func tick() -> void:
 					_legs.erase(actor["id"])
 			scheduler.finish(job["id"], "cancel_job")
 	_advance_needs()
+	resources.advance(_tick)
+	_plan_harvests()
 	planner.advance(_tick)
 	var available: Array[Dictionary] = []
 	var searching := needs.giver.searching_colonist_ids()
@@ -206,14 +218,18 @@ func tick() -> void:
 func _advance(actor: Dictionary, job: Dictionary) -> void:
 	var worker: String = actor["id"]
 	var is_need := NeedsAdapter.KIND.has(job["kind"])
-	var site_id := "" if is_need else _site_id(job["site"])
-	var origin: Vector3i = job["target"] if is_need else job["site"]
-	if (not is_need and site_id.is_empty()) or actor.get("lost", false) or not grid.walkable(_cell(actor)):
+	var is_harvest: bool = job["kind"] == HARVEST_JOB
+	var is_site := not is_need and not is_harvest
+	var site_id := _site_id(job["site"]) if is_site else ""
+	var origin: Vector3i = job["site"] if is_site else job["target"]
+	if (is_site and site_id.is_empty()) or actor.get("lost", false) or not grid.walkable(_cell(actor)):
 		_finish(actor, job, false)
 		return
 	var delivering: bool = job["kind"] == "site_fetch" and job["cell"] != null
 	var targets: Array[Vector3i] = []
-	if delivering:
+	if is_harvest and _harvest_deliveries.has(job["id"]):
+		targets = _reachable_stockpiles(_cell(actor))
+	elif delivering:
 		targets = _stands(origin).filter(func(cell: Vector3i) -> bool: return routing.reachable(_cell(actor), cell))
 	else:
 		targets.append(job["target"])
@@ -259,6 +275,9 @@ func _advance(actor: Dictionary, job: Dictionary) -> void:
 		actor["z"] = next.z
 		leg["step"] += 1
 		return
+	if is_harvest:
+		_advance_harvest(actor, job, leg)
+		return
 	if is_need:
 		if not needs.valid(job):
 			_finish(actor, job, false)
@@ -292,6 +311,71 @@ func _advance(actor: Dictionary, job: Dictionary) -> void:
 		elif not result["ok"] and result.get("reason") != "actor_on_site":
 			_finish(actor, job, false)
 
+
+func designate_harvest(cell: Vector3i) -> bool:
+	return resources.designate(cell)
+
+func _reachable_stockpiles(from: Vector3i) -> Array[Vector3i]:
+	var result: Array[Vector3i] = []
+	for cell: Vector3i in _stockpile:
+		if _is_stockpile(cell) and routing.reachable(from, cell):
+			result.append(cell)
+	result.sort_custom(func(a: Vector3i, b: Vector3i) -> bool:
+		var da := absi(a.x-from.x) + absi(a.y-from.y) + absi(a.z-from.z)
+		var db := absi(b.x-from.x) + absi(b.y-from.y) + absi(b.z-from.z)
+		if da != db: return da < db
+		if a.z != b.z: return a.z < b.z
+		if a.y != b.y: return a.y < b.y
+		return a.x < b.x)
+	return result
+
+func _plan_harvests() -> void:
+	var pending: Dictionary = {}
+	for job in _jobs():
+		if job["kind"] == HARVEST_JOB and job["status"] in ["queued", "active"]:
+			pending[job["target"]] = true
+	for cell in resources.marked():
+		if pending.has(cell) or not resources.available(cell):
+			continue
+		if _reachable_stockpiles(cell).is_empty():
+			continue
+		scheduler.submit(cell, Queue.Priority.NORMAL, _tick, HARVEST_JOB)
+
+func _cancel_harvest_job(job: Dictionary) -> void:
+	var assigned := scheduler.get_assignments()
+	for actor in actors:
+		if assigned.get(actor["id"], {}).get("job_id") == job["id"]:
+			_finish(actor, job, false)
+			return
+	scheduler.finish(job["id"], "cancel_job")
+	_harvest_deliveries.erase(job["id"])
+
+func _advance_harvest(actor: Dictionary, job: Dictionary, leg: Dictionary) -> void:
+	var job_id: String = job["id"]
+	if _harvest_deliveries.has(job_id):
+		if not _is_stockpile(_cell(actor)):
+			_finish(actor, job, false)
+			return
+		_drop_hands(actor)
+		_finish(actor, job, true)
+		return
+	var target: Vector3i = job["target"]
+	if not resources.available(target) or not resources.is_marked(target):
+		_finish(actor, job, false)
+		return
+	if _reachable_stockpiles(target).is_empty():
+		_finish(actor, job, false)
+		return
+	leg["harvest_ticks"] = int(leg.get("harvest_ticks", 0)) + 1
+	if int(leg["harvest_ticks"]) < resources.work_ticks(target):
+		return
+	var result := resources.harvest(target, Inventory.free_capacity(actor), _tick)
+	if not result["ok"]:
+		_finish(actor, job, false)
+		return
+	Inventory.add_to_hands(actor, result["kind"], result["quantity"])
+	_harvest_deliveries[job_id] = true
+	_legs.erase(actor["id"])
 
 ## Needs run on the same tick as construction. Original NeedGiver controls
 ## thresholds, source ranking, backoff, and exclusive worker commitments.
@@ -331,6 +415,8 @@ func _advance_needs() -> void:
 ## Reject a block that would cut a worker off from all previously reachable
 ## stockpiles. With no reachable stockpile, no new safety claim is made.
 func _construction_guard(cell: Vector3i, kind: String) -> String:
+	if resources.protects(cell):
+		return "natural_resource_on_site"
 	if kind == "stair":
 		return ""
 	if needs.protected_cell(cell):
